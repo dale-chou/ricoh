@@ -1,0 +1,17 @@
+plugins { id "com.android.application" }
+
+android {
+    namespace "tw.example.gr2import"
+    compileSdk 34
+    defaultConfig {
+        applicationId "tw.example.gr2import"
+        minSdk 29
+        targetSdk 34
+        versionCode 1
+        versionName "0.1"
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
