@@ -50,6 +50,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.file.Files;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -57,6 +60,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
@@ -65,6 +69,9 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity {
     private static final String BASE = "http://192.168.0.1/v1";
@@ -79,7 +86,14 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService work = Executors.newCachedThreadPool();
-    private final ExecutorService thumbs = Executors.newFixedThreadPool(2);
+    private final ExecutorService thumbs = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+            new LinkedBlockingDeque<Runnable>() {
+                @Override
+                public boolean offer(Runnable task) {
+                    return offerFirst(task);
+                }
+            });
+    private volatile long listBytes;
     private final LruCache<String, Bitmap> cache = new LruCache<>(300);
     private final StringBuilder log = new StringBuilder();
 
@@ -201,7 +215,7 @@ public class MainActivity extends Activity {
         box.addView(button("開啟手機的 Wi-Fi 設定", false, v -> openSettings(Settings.ACTION_WIFI_SETTINGS)), row(52, 12));
         box.addView(button("相機名稱與密碼", false, v -> editCamera(false)), row(52, 12));
         box.addView(button("複製診斷紀錄", false, v -> copyLog()), row(52, 12));
-        box.addView(label("版本 0.2・非官方測試版", 12, MUTED), row(0, 16));
+        box.addView(label("版本 0.3・非官方測試版", 12, MUTED), row(0, 16));
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
@@ -268,7 +282,7 @@ public class MainActivity extends Activity {
     private void copyLog() {
         String text;
         synchronized (log) {
-            text = "版本 0.2, Android SDK " + android.os.Build.VERSION.SDK_INT + ", "
+            text = "版本 0.3, Android SDK " + android.os.Build.VERSION.SDK_INT + ", "
                     + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + "\n" + log;
         }
         getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("GR II log", text));
@@ -417,29 +431,78 @@ public class MainActivity extends Activity {
         ui.postDelayed(() -> tick(mine, name, locationOn), 1000);
     }
 
+    private String listKey() {
+        return "list:" + prefs.getString("ssid", "");
+    }
+
     private void useCamera(int mine, Network network) {
         camera = network;
-        status("已加入相機 Wi-Fi", "正在讀取照片清單…", true);
+        String saved = prefs.getString(listKey(), "");
+        boolean cached = !saved.isEmpty();
+        if (cached) {
+            connecting = false;
+            all.clear();
+            all.addAll(Arrays.asList(saved.split("\n")));
+            showPhotos();
+            photoStatus.setText("先顯示上次的清單，正在向相機更新…");
+        } else {
+            listBytes = 0;
+            waitForList(mine, System.currentTimeMillis());
+        }
         work.execute(() -> {
             try {
+                long start = System.currentTimeMillis();
                 List<String> found = list(mine, network);
+                note("listed " + found.size() + " in " + (System.currentTimeMillis() - start) + " ms");
                 ui.post(() -> {
                     if (mine != session) return;
-                    note("listed " + found.size());
+                    prefs.edit().putString(listKey(), String.join("\n", found)).apply();
                     connecting = false;
-                    all.clear();
-                    all.addAll(found);
-                    showPhotos();
+                    if (!cached) {
+                        all.clear();
+                        all.addAll(found);
+                        showPhotos();
+                    } else {
+                        update(found);
+                    }
                 });
             } catch (Exception e) {
                 note("list failed " + e);
                 ui.post(() -> {
                     if (mine != session) return;
-                    disconnect("連上 Wi-Fi，但相機沒有回應",
-                            "請關閉 VPN 與阻擋程式，確認相機不在錄影模式。\n(" + e.getMessage() + ")");
+                    if (cached) {
+                        if (!importing) photoStatus.setText("清單更新失敗，目前顯示上次的清單。");
+                    } else {
+                        disconnect("連上 Wi-Fi，但讀不到照片清單",
+                                "請再按一次連線。仍失敗時，按「複製診斷紀錄」回報。\n(" + e.getMessage() + ")");
+                    }
                 });
             }
         });
+    }
+
+    private void waitForList(int mine, long start) {
+        if (mine != session || !connecting || onPhotos) return;
+        long seconds = (System.currentTimeMillis() - start) / 1000;
+        status("已加入相機 Wi-Fi", "正在讀取照片清單，已 " + seconds + " 秒，收到 " + listBytes / 1024
+                + " KB。\n照片多時第一次會比較久。", true);
+        ui.postDelayed(() -> waitForList(mine, start), 1000);
+    }
+
+    /** Merges a fresh list into the screen without undoing the user's choices. */
+    private void update(List<String> found) {
+        Set<String> before = new HashSet<>(all);
+        all.clear();
+        all.addAll(found);
+        shown.clear();
+        for (String path : all) {
+            if (!showRaw && path.toUpperCase(Locale.US).endsWith(".DNG")) continue;
+            shown.add(path);
+            if (!before.contains(path) && !done.contains(path)) selected.add(path);
+        }
+        selected.retainAll(new HashSet<>(shown));
+        if (!importing) photoStatus.setText("清單已更新，共 " + shown.size() + " 張，已選 " + selected.size() + " 張");
+        refresh();
     }
 
     private void disconnectQuietly() {
@@ -491,7 +554,7 @@ public class MainActivity extends Activity {
     private HttpURLConnection open(Network network, String path, int timeout) throws IOException {
         HttpURLConnection c = (HttpURLConnection) network.openConnection(new URL(BASE + path));
         c.setConnectTimeout(timeout);
-        c.setReadTimeout(Math.max(timeout, 15000));
+        c.setReadTimeout(path.equals("/photos") ? 90000 : Math.max(timeout, 15000));
         int code = c.getResponseCode();
         if (code != 200) {
             c.disconnect();
@@ -505,7 +568,10 @@ public class MainActivity extends Activity {
         try (InputStream in = c.getInputStream()) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buffer = new byte[16384];
-            for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
+            for (int n; (n = in.read(buffer)) != -1; ) {
+                out.write(buffer, 0, n);
+                if (path.equals("/photos")) listBytes = out.size();
+            }
             return out.toByteArray();
         } finally {
             c.disconnect();
@@ -526,7 +592,7 @@ public class MainActivity extends Activity {
 
     private List<String> list(int mine, Network network) throws Exception {
         Exception last = new IOException("cancelled");
-        for (int attempt = 0; attempt < 4 && mine == session; attempt++) {
+        for (int attempt = 0; attempt < 2 && mine == session; attempt++) {
             if (attempt > 0) Thread.sleep(1000L << (attempt - 1));
             try {
                 JSONArray dirs = new JSONObject(new String(fetch(network, "/photos", 8000), "UTF-8"))
@@ -696,13 +762,34 @@ public class MainActivity extends Activity {
         image.setImageBitmap(ready);
         Network network = camera;
         // Photos have priority over thumbnails on the camera's slow Wi-Fi.
-        if (ready != null || network == null || importing) return;
+        if (ready != null || network == null) return;
+        String camName = prefs.getString("ssid", "");
+        File file = new File(getCacheDir(), "t_" + (camName + "_" + path).replaceAll("[^A-Za-z0-9._-]", "_"));
         thumbs.execute(() -> {
-            if (importing || !path.equals(image.getTag())) return;
+            if (!path.equals(image.getTag())) return;
             try {
-                byte[] data = fetch(network, "/photos/" + Uri.encode(path, "/") + "?size=thumb", 8000);
-                Bitmap bitmap = BitmapFactory.decodeByteArray(data, 0, data.length);
+                byte[] data;
+                if (file.length() > 0) {
+                    data = Files.readAllBytes(file.toPath());
+                } else {
+                    if (importing) return;
+                    long start = System.currentTimeMillis();
+                    data = fetch(network, "/photos/" + Uri.encode(path, "/") + "?size=thumb", 8000);
+                    note("thumb " + data.length / 1024 + " KB " + (System.currentTimeMillis() - start) + " ms");
+                }
+                BitmapFactory.Options options = new BitmapFactory.Options();
+                options.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(data, 0, data.length, options);
+                options.inSampleSize = 1;
+                while (options.outWidth / (options.inSampleSize * 2) >= 240) options.inSampleSize *= 2;
+                options.inJustDecodeBounds = false;
+                Bitmap bitmap = BitmapFactory.decodeByteArray(data, 0, data.length, options);
                 if (bitmap == null) return;
+                if (file.length() == 0 && data.length < 500_000) {
+                    try (FileOutputStream out = new FileOutputStream(file)) {
+                        out.write(data);
+                    }
+                }
                 cache.put(path, bitmap);
                 ui.post(() -> {
                     if (path.equals(image.getTag())) image.setImageBitmap(bitmap);
