@@ -1,14 +1,12 @@
-# GR II 匯入（非官方測試版 0.1）
+# GR II 匯入（非官方測試版 0.2）
 
-尚未編譯，也未在實機或 GR II 上測試。需要 Android 10 以上。
+尚未在 GR II 上驗證。需要 Android 10 以上。
 
-## 用 GitHub 產生 APK
-1. （已建立）
-2. （已上傳）
-3. 確認有 `.github/workflows/build.yml`。網頁拖曳上傳常會漏掉 `.` 開頭的資料夾；
-   漏掉時用 Add file > Create new file，檔名輸入 `.github/workflows/build.yml`，貼上內容。
-4. 到 Actions 分頁，選 Build APK > Run workflow。
-5. 成功後在該次執行頁面下方下載 `gr2import-apk`，解壓縮得到 `app-debug.apk`。
-6. 傳到手機開啟，依提示允許安裝未知來源的應用程式。
+## 取得 APK
+到 Actions 分頁，打開最新一次成功的 Build APK，下載 `gr2import-apk`。
 
-每次重新打包的簽章可能不同，更新前需先移除舊版（已匯入紀錄會清除）。
+## 連不上時
+1. 暫停 VPN 與 AdGuard 類阻擋程式。
+2. 開啟手機定位與 Wi-Fi。
+3. 在手機的 Wi-Fi 設定手動連上相機，回到 App 按「連線相機」。
+4. 按「複製診斷紀錄」回報。

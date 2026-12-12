@@ -12,6 +12,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
+      # Keep one signing key between builds so updates install over the old app.
+      - uses: actions/cache@v4
+        id: key
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+      - if: steps.key.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.android
+          rm -f ~/.android/debug.keystore
+          keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
       - run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:

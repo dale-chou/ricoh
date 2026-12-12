@@ -1,26 +1,50 @@
 package tw.example.gr2import;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.location.LocationManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.net.wifi.WifiNetworkSpecifier;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.text.InputType;
+import android.util.LruCache;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.GridView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -31,90 +55,307 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
     private static final String BASE = "http://192.168.0.1/v1";
+    private static final int BG = 0xFF111213;
+    private static final int CARD = 0xFF1C1E20;
+    private static final int LINE = 0xFF4A4E52;
+    private static final int TEXT = 0xFFF2F2EF;
+    private static final int MUTED = 0xFFA9ADB0;
+    private static final int ACCENT = 0xFFE8B04B;
+    private static final int ACCENT_TEXT = 0xFF17130A;
+    private static final int GOOD = 0xFF7CCB92;
 
-    private EditText ssid, password;
-    private CheckBox raw;
-    private Button button;
-    private TextView status;
-    private ProgressBar bar;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService work = Executors.newCachedThreadPool();
+    private final ExecutorService thumbs = Executors.newFixedThreadPool(2);
+    private final LruCache<String, Bitmap> cache = new LruCache<>(300);
+    private final StringBuilder log = new StringBuilder();
+
     private SharedPreferences prefs;
     private ConnectivityManager cm;
     private ConnectivityManager.NetworkCallback callback;
-    private volatile Thread worker;
+
+    // Connection state. "session" changes whenever an attempt starts or ends.
+    private volatile int session;
+    private volatile Network camera;
+    private volatile boolean importing;
+    private volatile int importRun;
+    private boolean connecting;
+    private boolean probing;
+    private long startedAt;
+
+    // Home screen
+    private TextView headline, detail;
+    private Button mainButton;
+    private ProgressBar spinner;
+
+    // Photo screen
+    private final List<String> all = new ArrayList<>();
+    private final List<String> shown = new ArrayList<>();
+    private final Set<String> selected = new HashSet<>();
+    private Set<String> done = new HashSet<>();
+    private boolean showRaw;
+    private boolean onPhotos;
+    private PhotoAdapter adapter;
+    private TextView photoStatus;
+    private Button importButton, selectButton;
+    private ProgressBar progress;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences("gr2", MODE_PRIVATE);
         cm = getSystemService(ConnectivityManager.class);
+        done = new HashSet<>(prefs.getStringSet("done", new HashSet<>()));
+        showRaw = prefs.getBoolean("raw", false);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+        showHome();
+    }
 
+    // ---------------------------------------------------------------- views
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private TextView label(String text, int size, int color) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        t.setLineSpacing(0, 1.25f);
+        return t;
+    }
+
+    private GradientDrawable shape(int fill, int stroke, int radius) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radius));
+        if (stroke != 0) d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    private Button button(String text, boolean primary, View.OnClickListener action) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(primary ? 18 : 15);
+        b.setTextColor(primary ? ACCENT_TEXT : TEXT);
+        if (primary) b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackground(shape(primary ? ACCENT : BG, primary ? 0 : LINE, 30));
+        b.setStateListAnimator(null);
+        b.setOnClickListener(action);
+        return b;
+    }
+
+    private LinearLayout.LayoutParams row(int height, int top) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                height > 0 ? dp(height) : ViewGroup.LayoutParams.WRAP_CONTENT);
+        p.topMargin = dp(top);
+        return p;
+    }
+
+    private void showHome() {
+        onPhotos = false;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (24 * getResources().getDisplayMetrics().density);
-        box.setPadding(pad, pad * 2, pad, pad);
+        box.setPadding(dp(24), dp(32), dp(24), dp(24));
 
-        TextView title = new TextView(this);
-        title.setText("GR II 照片匯入");
-        title.setTextSize(24);
-        box.addView(title);
+        box.addView(label("GR II 匯入", 14, MUTED), row(0, 0));
+        String name = prefs.getString("ssid", "");
+        box.addView(label(name.isEmpty() ? "我的 GR II" : name, 30, TEXT), row(0, 4));
 
-        ssid = new EditText(this);
-        ssid.setHint("相機 Wi-Fi 名稱 (SSID)");
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(20), dp(20), dp(20), dp(20));
+        card.setBackground(shape(CARD, 0, 18));
+        headline = label("", 20, TEXT);
+        headline.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(headline, row(0, 0));
+        detail = label("", 15, MUTED);
+        card.addView(detail, row(0, 8));
+        spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        spinner.setIndeterminate(true);
+        card.addView(spinner, row(0, 12));
+        box.addView(card, row(0, 24));
+
+        mainButton = button("", true, v -> {
+            if (connecting) disconnect("已取消", "需要時再按一次連線。");
+            else connect();
+        });
+        box.addView(mainButton, row(60, 24));
+        box.addView(button("開啟手機的 Wi-Fi 設定", false, v -> openSettings(Settings.ACTION_WIFI_SETTINGS)), row(52, 12));
+        box.addView(button("相機名稱與密碼", false, v -> editCamera(false)), row(52, 12));
+        box.addView(button("複製診斷紀錄", false, v -> copyLog()), row(52, 12));
+        box.addView(label("版本 0.2・非官方測試版", 12, MUTED), row(0, 16));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(BG);
+        scroll.addView(box);
+        setContentView(scroll);
+        status("尚未連線", "打開相機的 Wi-Fi，再按下方按鈕。", false);
+    }
+
+    private void status(String title, String text, boolean busy) {
+        if (onPhotos) return;
+        headline.setText(title);
+        detail.setText(text);
+        spinner.setVisibility(busy ? View.VISIBLE : View.GONE);
+        mainButton.setText(busy ? "取消" : "連線相機");
+    }
+
+    private void editCamera(boolean thenConnect) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(24), dp(8), dp(24), 0);
+        EditText ssid = new EditText(this);
+        ssid.setHint("Wi-Fi 名稱，例如 RICOH_XXXXXX");
         ssid.setSingleLine(true);
         ssid.setText(prefs.getString("ssid", ""));
         box.addView(ssid);
-
-        password = new EditText(this);
-        password.setHint("密碼");
+        EditText password = new EditText(this);
+        password.setHint("密碼（相機「Wi-Fi 資訊」）");
         password.setSingleLine(true);
-        password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         password.setText(prefs.getString("password", ""));
         box.addView(password);
+        new AlertDialog.Builder(this)
+                .setTitle("相機名稱與密碼")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("儲存", (d, w) -> {
+                    prefs.edit().putString("ssid", ssid.getText().toString().trim())
+                            .putString("password", password.getText().toString().trim()).apply();
+                    showHome();
+                    if (thenConnect) connect();
+                })
+                .show();
+    }
 
-        raw = new CheckBox(this);
-        raw.setText("同時匯入 RAW (DNG)");
-        raw.setChecked(prefs.getBoolean("raw", false));
-        box.addView(raw);
+    private void openSettings(String action) {
+        try {
+            startActivity(new Intent(action));
+        } catch (ActivityNotFoundException e) {
+            toast("請從手機的「設定」開啟。");
+        }
+    }
 
-        button = new Button(this);
-        button.setText("連線並匯入新照片");
-        button.setOnClickListener(v -> {
-            if (callback == null) connect();
-            else stop("已停止。下次只會傳還沒完成的照片。");
-        });
-        box.addView(button);
+    private void toast(String text) {
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+    }
 
-        bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        box.addView(bar);
+    private void note(String line) {
+        String entry = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()) + " " + line + "\n";
+        synchronized (log) {
+            log.append(entry);
+        }
+    }
 
-        status = new TextView(this);
-        status.setTextSize(16);
-        status.setText("先打開相機的 Wi-Fi，再按按鈕。傳輸時請讓本畫面保持開啟。");
-        box.addView(status);
+    private void copyLog() {
+        String text;
+        synchronized (log) {
+            text = "版本 0.2, Android SDK " + android.os.Build.VERSION.SDK_INT + ", "
+                    + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + "\n" + log;
+        }
+        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("GR II log", text));
+        toast("已複製，可以直接貼到對話裡。");
+    }
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(box);
-        setContentView(scroll);
+    // ---------------------------------------------------------------- connection
+
+    private boolean vpnActive() {
+        for (Network n : cm.getAllNetworks()) {
+            NetworkCapabilities c = cm.getNetworkCapabilities(n);
+            if (c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true;
+        }
+        return false;
     }
 
     private void connect() {
-        String name = ssid.getText().toString().trim();
-        String key = password.getText().toString();
-        if (name.isEmpty() || key.length() < 8 || key.length() > 63) {
-            status.setText("請輸入相機的 Wi-Fi 名稱和密碼（至少 8 碼）。");
+        note("connect pressed");
+        WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+        if (!wifi.isWifiEnabled()) {
+            note("wifi off");
+            status("手機的 Wi-Fi 是關閉的", "請開啟 Wi-Fi 後再按一次連線。", false);
+            openSettings(Settings.ACTION_WIFI_SETTINGS);
             return;
         }
-        prefs.edit().putString("ssid", name).putString("password", key)
-                .putBoolean("raw", raw.isChecked()).apply();
-        final boolean withRaw = raw.isChecked();
+        if (vpnActive()) {
+            note("vpn active");
+            new AlertDialog.Builder(this)
+                    .setTitle("偵測到 VPN")
+                    .setMessage("AdGuard 這類阻擋程式也算 VPN，通常會讓 App 連不到相機。請先暫停，再按連線。")
+                    .setPositiveButton("開啟 VPN 設定", (d, w) -> openSettings(Settings.ACTION_VPN_SETTINGS))
+                    .setNegativeButton("仍要嘗試", (d, w) -> begin())
+                    .show();
+            return;
+        }
+        begin();
+    }
 
+    private void begin() {
+        disconnectQuietly();
+        connecting = true;
+        startedAt = System.currentTimeMillis();
+        int mine = ++session;
+        status("正在連線", "檢查手機是否已連上相機…", true);
+        probeExisting(mine, true);
+    }
+
+    /** Uses a Wi-Fi the phone has already joined (for example from system settings). */
+    private void probeExisting(int mine, boolean thenRequest) {
+        if (probing) return;
+        probing = true;
+        work.execute(() -> {
+            Network found = null;
+            for (Network n : cm.getAllNetworks()) {
+                NetworkCapabilities c = cm.getNetworkCapabilities(n);
+                if (c == null || !c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+                if (model(n, 3000) != null) {
+                    found = n;
+                    break;
+                }
+            }
+            Network result = found;
+            ui.post(() -> {
+                probing = false;
+                if (mine != session || camera != null) return;
+                if (result != null) {
+                    note("already on camera wifi");
+                    useCamera(mine, result);
+                } else if (thenRequest) {
+                    requestCamera(mine);
+                }
+            });
+        });
+    }
+
+    private void requestCamera(int mine) {
+        String name = prefs.getString("ssid", "");
+        String key = prefs.getString("password", "");
+        if (name.isEmpty() || key.length() < 8 || key.length() > 63) {
+            disconnect("還沒有相機資料", "輸入相機的 Wi-Fi 名稱和密碼（至少 8 碼）。");
+            editCamera(true);
+            return;
+        }
+        LocationManager location = getSystemService(LocationManager.class);
+        boolean locationOn = location == null || location.isLocationEnabled();
+        note("request wifi, location=" + locationOn);
         NetworkRequest request;
         try {
             request = new NetworkRequest.Builder()
@@ -124,169 +365,430 @@ public class MainActivity extends Activity {
                             .setSsid(name).setWpa2Passphrase(key).build())
                     .build();
         } catch (IllegalArgumentException e) {
-            status.setText("名稱或密碼含有無法使用的字元。");
+            disconnect("名稱或密碼格式不對", "請重新輸入。");
             return;
         }
-
         callback = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network network) {
-                runOnUiThread(() -> {
-                    if (callback != this || worker != null) return;
-                    worker = new Thread(() -> importPhotos(network, withRaw));
-                    worker.start();
+                ui.post(() -> {
+                    if (mine != session || camera != null) return;
+                    note("wifi joined");
+                    useCamera(mine, network);
                 });
             }
 
             @Override
             public void onUnavailable() {
-                runOnUiThread(() -> {
-                    if (callback == this) stop("連不上相機。請確認相機 Wi-Fi 已開啟、密碼正確。");
+                ui.post(() -> {
+                    if (mine != session || camera != null) return;
+                    note("wifi unavailable");
+                    disconnect("找不到相機或加入失敗",
+                            "1. 確認相機 Wi-Fi 已開啟\n2. 核對名稱與密碼\n3. 開啟手機定位\n"
+                                    + "4. 仍不行時，按「開啟手機的 Wi-Fi 設定」手動連上相機，再回來按連線。");
                 });
             }
 
             @Override
             public void onLost(Network network) {
-                runOnUiThread(() -> {
-                    if (callback == this) stop("連線中斷。重新按按鈕，只會傳剩下的照片。");
+                ui.post(() -> {
+                    if (mine != session || !network.equals(camera)) return;
+                    note("wifi lost");
+                    disconnect("連線中斷", "重新連線後，只會傳還沒完成的照片。");
                 });
             }
         };
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        button.setText("停止");
-        status.setText("正在加入相機 Wi-Fi。若手機跳出確認視窗，請按「連線」。");
-        cm.requestNetwork(request, callback, 30000);
+        try {
+            cm.requestNetwork(request, callback, 45000);
+        } catch (RuntimeException e) {
+            note("request failed " + e);
+            callback = null;
+            disconnect("手機拒絕連線要求", "請按「開啟手機的 Wi-Fi 設定」手動連上相機，再回來按連線。");
+            return;
+        }
+        tick(mine, name, locationOn);
     }
 
-    private void stop(String message) {
-        Thread t = worker;
-        worker = null;
-        if (t != null) t.interrupt();
+    private void tick(int mine, String name, boolean locationOn) {
+        if (mine != session || camera != null) return;
+        long seconds = (System.currentTimeMillis() - startedAt) / 1000;
+        status("正在尋找 " + name, "已等待 " + seconds + " 秒。跳出確認視窗時請按「連線」。"
+                + (locationOn ? "" : "\n手機定位目前關閉，可能找不到相機。"), true);
+        ui.postDelayed(() -> tick(mine, name, locationOn), 1000);
+    }
+
+    private void useCamera(int mine, Network network) {
+        camera = network;
+        status("已加入相機 Wi-Fi", "正在讀取照片清單…", true);
+        work.execute(() -> {
+            try {
+                List<String> found = list(mine, network);
+                ui.post(() -> {
+                    if (mine != session) return;
+                    note("listed " + found.size());
+                    connecting = false;
+                    all.clear();
+                    all.addAll(found);
+                    showPhotos();
+                });
+            } catch (Exception e) {
+                note("list failed " + e);
+                ui.post(() -> {
+                    if (mine != session) return;
+                    disconnect("連上 Wi-Fi，但相機沒有回應",
+                            "請關閉 VPN 與阻擋程式，確認相機不在錄影模式。\n(" + e.getMessage() + ")");
+                });
+            }
+        });
+    }
+
+    private void disconnectQuietly() {
+        session++;
+        importRun++;
+        importing = false;
+        connecting = false;
+        camera = null;
         if (callback != null) {
-            cm.unregisterNetworkCallback(callback);
+            try {
+                cm.unregisterNetworkCallback(callback);
+            } catch (IllegalArgumentException ignored) {
+                // already released by the system
+            }
             callback = null;
         }
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        button.setText("連線並匯入新照片");
-        status.setText(message);
+    }
+
+    private void disconnect(String title, String text) {
+        disconnectQuietly();
+        if (onPhotos) showHome();
+        status(title, text, false);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // The user may have joined the camera from system settings while we were waiting.
+        if (connecting && camera == null) probeExisting(session, false);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (onPhotos) disconnect("已離開相機", "需要時再按一次連線。");
+        else super.onBackPressed();
     }
 
     @Override
     protected void onDestroy() {
-        if (callback != null) stop("");
+        disconnectQuietly();
+        work.shutdownNow();
+        thumbs.shutdownNow();
         super.onDestroy();
     }
 
-    private boolean cancelled() {
-        return worker != Thread.currentThread();
-    }
+    // ---------------------------------------------------------------- camera
 
-    private void say(String message, int done, int total) {
-        Thread from = Thread.currentThread();
-        runOnUiThread(() -> {
-            if (worker != from) return;
-            status.setText(message);
-            bar.setMax(Math.max(total, 1));
-            bar.setProgress(done);
-        });
-    }
-
-    private void finishWith(String message) {
-        Thread from = Thread.currentThread();
-        runOnUiThread(() -> {
-            if (worker == from) stop(message);
-        });
-    }
-
-    private HttpURLConnection open(Network network, String path) throws IOException {
+    private HttpURLConnection open(Network network, String path, int timeout) throws IOException {
         HttpURLConnection c = (HttpURLConnection) network.openConnection(new URL(BASE + path));
-        c.setConnectTimeout(8000);
-        c.setReadTimeout(20000);
-        if (c.getResponseCode() != 200) {
-            int code = c.getResponseCode();
+        c.setConnectTimeout(timeout);
+        c.setReadTimeout(Math.max(timeout, 15000));
+        int code = c.getResponseCode();
+        if (code != 200) {
             c.disconnect();
             throw new IOException("HTTP " + code);
         }
         return c;
     }
 
-    private String list(Network network) throws Exception {
-        Exception last = null;
-        for (int attempt = 0; attempt < 4; attempt++) {
+    private byte[] fetch(Network network, String path, int timeout) throws IOException {
+        HttpURLConnection c = open(network, path, timeout);
+        try (InputStream in = c.getInputStream()) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[16384];
+            for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
+            return out.toByteArray();
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private String model(Network network, int timeout) {
+        try {
+            String model = new JSONObject(new String(fetch(network, "/props", timeout), "UTF-8"))
+                    .optString("model");
+            note("props model=" + model);
+            return model.contains("GR") || model.contains("RICOH") ? model : null;
+        } catch (Exception e) {
+            note("props failed " + e);
+            return null;
+        }
+    }
+
+    private List<String> list(int mine, Network network) throws Exception {
+        Exception last = new IOException("cancelled");
+        for (int attempt = 0; attempt < 4 && mine == session; attempt++) {
             if (attempt > 0) Thread.sleep(1000L << (attempt - 1));
             try {
-                HttpURLConnection c = open(network, "/photos");
-                try (InputStream in = c.getInputStream()) {
-                    ByteArrayOutputStream out = new ByteArrayOutputStream();
-                    byte[] buffer = new byte[8192];
-                    for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
-                    return out.toString("UTF-8");
-                } finally {
-                    c.disconnect();
+                JSONArray dirs = new JSONObject(new String(fetch(network, "/photos", 8000), "UTF-8"))
+                        .getJSONArray("dirs");
+                List<String> found = new ArrayList<>();
+                for (int i = 0; i < dirs.length(); i++) {
+                    JSONObject dir = dirs.getJSONObject(i);
+                    JSONArray files = dir.getJSONArray("files");
+                    for (int j = 0; j < files.length(); j++) {
+                        String file = files.getString(j);
+                        String upper = file.toUpperCase(Locale.US);
+                        if (upper.endsWith(".JPG") || upper.endsWith(".DNG")) {
+                            found.add(dir.getString("name") + "/" + file);
+                        }
+                    }
                 }
+                Collections.reverse(found);
+                return found;
             } catch (IOException e) {
+                note("list attempt " + (attempt + 1) + " " + e);
                 last = e;
             }
         }
         throw last;
     }
 
-    private void importPhotos(Network network, boolean withRaw) {
-        try {
-            say("讀取照片清單…", 0, 1);
-            Set<String> done = new HashSet<>(prefs.getStringSet("done", new HashSet<>()));
-            List<String> todo = new ArrayList<>();
-            JSONArray dirs = new JSONObject(list(network)).getJSONArray("dirs");
-            for (int i = 0; i < dirs.length(); i++) {
-                JSONObject dir = dirs.getJSONObject(i);
-                JSONArray files = dir.getJSONArray("files");
-                for (int j = 0; j < files.length(); j++) {
-                    String file = files.getString(j);
-                    String upper = file.toUpperCase();
-                    boolean wanted = upper.endsWith(".JPG") || (withRaw && upper.endsWith(".DNG"));
-                    String path = dir.getString("name") + "/" + file;
-                    if (wanted && !done.contains(path)) todo.add(path);
-                }
+    // ---------------------------------------------------------------- photos
+
+    private void showPhotos() {
+        onPhotos = true;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(BG);
+        box.setPadding(dp(12), dp(16), dp(12), dp(12));
+
+        TextView title = label("相機裡的照片", 22, TEXT);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(title, row(0, 0));
+        photoStatus = label("", 14, MUTED);
+        box.addView(photoStatus, row(0, 4));
+
+        LinearLayout tools = new LinearLayout(this);
+        tools.setGravity(Gravity.CENTER_VERTICAL);
+        CheckBox raw = new CheckBox(this);
+        raw.setText("顯示 RAW");
+        raw.setTextColor(TEXT);
+        raw.setChecked(showRaw);
+        raw.setOnCheckedChangeListener((v, checked) -> {
+            if (importing) {
+                v.setChecked(showRaw);
+                return;
             }
-            int ok = 0, failed = 0, inRow = 0;
-            for (String path : todo) {
-                if (cancelled()) return;
-                say("匯入中 " + (ok + failed + 1) + " / " + todo.size() + "\n" + path, ok, todo.size());
-                if (download(network, path)) {
-                    ok++;
-                    inRow = 0;
-                    done.add(path);
-                    prefs.edit().putStringSet("done", new HashSet<>(done)).apply();
-                } else {
-                    if (cancelled()) return;
-                    failed++;
-                    if (++inRow == 3) {
-                        finishWith("連續 3 張失敗，已停止。完成 " + ok + " 張。");
-                        return;
-                    }
-                }
+            showRaw = checked;
+            prefs.edit().putBoolean("raw", checked).apply();
+            filter();
+        });
+        tools.addView(raw, new LinearLayout.LayoutParams(0, dp(48), 1));
+        selectButton = button("", false, v -> {
+            if (importing) return;
+            if (selected.isEmpty()) selected.addAll(shown);
+            else selected.clear();
+            refresh();
+        });
+        tools.addView(selectButton, new LinearLayout.LayoutParams(dp(120), dp(44)));
+        box.addView(tools, row(0, 4));
+
+        GridView grid = new GridView(this);
+        grid.setNumColumns(3);
+        grid.setHorizontalSpacing(dp(4));
+        grid.setVerticalSpacing(dp(4));
+        adapter = new PhotoAdapter();
+        grid.setAdapter(adapter);
+        grid.setOnItemClickListener((parent, view, position, id) -> {
+            if (importing) return;
+            String path = shown.get(position);
+            if (!selected.remove(path)) selected.add(path);
+            refresh();
+        });
+        LinearLayout.LayoutParams fill = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1);
+        fill.topMargin = dp(8);
+        box.addView(grid, fill);
+
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setVisibility(View.GONE);
+        box.addView(progress, row(0, 8));
+        importButton = button("", true, v -> {
+            if (importing) stopImport("已停止。已完成的照片都保留著。");
+            else startImport();
+        });
+        box.addView(importButton, row(56, 8));
+        setContentView(box);
+        filter();
+    }
+
+    /** Applies the RAW filter and preselects everything not yet imported. */
+    private void filter() {
+        shown.clear();
+        selected.clear();
+        for (String path : all) {
+            if (!showRaw && path.toUpperCase(Locale.US).endsWith(".DNG")) continue;
+            shown.add(path);
+            if (!done.contains(path)) selected.add(path);
+        }
+        photoStatus.setText("共 " + shown.size() + " 張，新照片 " + selected.size() + " 張已先幫你選好");
+        refresh();
+    }
+
+    private void refresh() {
+        selectButton.setText(selected.isEmpty() ? "全部選取" : "取消選取");
+        importButton.setText(importing ? "停止" : selected.isEmpty() ? "請點選照片" : "匯入 " + selected.size() + " 張");
+        importButton.setEnabled(importing || !selected.isEmpty());
+        importButton.setAlpha(importButton.isEnabled() ? 1f : 0.4f);
+        adapter.notifyDataSetChanged();
+    }
+
+    private class PhotoAdapter extends BaseAdapter {
+        @Override
+        public int getCount() {
+            return shown.size();
+        }
+
+        @Override
+        public Object getItem(int position) {
+            return shown.get(position);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return position;
+        }
+
+        @Override
+        public View getView(int position, View old, ViewGroup parent) {
+            FrameLayout cell = (FrameLayout) old;
+            if (cell == null) {
+                cell = new FrameLayout(MainActivity.this);
+                cell.setLayoutParams(new GridView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(112)));
+                ImageView image = new ImageView(MainActivity.this);
+                image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                image.setBackgroundColor(CARD);
+                cell.addView(image);
+                TextView name = label("", 10, Color.WHITE);
+                name.setBackgroundColor(0xAA000000);
+                name.setPadding(dp(4), 0, dp(4), 0);
+                cell.addView(name, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START));
+                TextView mark = label("✓", 16, ACCENT_TEXT);
+                mark.setGravity(Gravity.CENTER);
+                mark.setBackground(shape(ACCENT, 0, 14));
+                cell.addView(mark, new FrameLayout.LayoutParams(dp(28), dp(28), Gravity.TOP | Gravity.END));
             }
-            finishWith(todo.isEmpty() ? "沒有新照片。"
-                    : "完成 " + ok + " 張" + (failed > 0 ? "，失敗 " + failed + " 張（再按一次重試）" : "")
-                    + "。照片在相簿的 Pictures/GRII。");
-        } catch (InterruptedException e) {
-            // stopped by the user
-        } catch (Exception e) {
-            finishWith("讀取失敗：" + e.getMessage() + "\n請關閉 VPN，並確認相機不在錄影模式。");
+            String path = shown.get(position);
+            ImageView image = (ImageView) cell.getChildAt(0);
+            TextView name = (TextView) cell.getChildAt(1);
+            View mark = cell.getChildAt(2);
+            name.setText(path.substring(path.indexOf('/') + 1) + (done.contains(path) ? "・已匯入" : ""));
+            name.setTextColor(done.contains(path) ? GOOD : Color.WHITE);
+            mark.setVisibility(selected.contains(path) ? View.VISIBLE : View.GONE);
+            cell.setContentDescription(name.getText() + (selected.contains(path) ? "，已選取" : ""));
+            loadThumb(image, path);
+            return cell;
         }
     }
 
-    private boolean download(Network network, String path) throws InterruptedException {
+    private void loadThumb(ImageView image, String path) {
+        image.setTag(path);
+        Bitmap ready = cache.get(path);
+        image.setImageBitmap(ready);
+        Network network = camera;
+        // Photos have priority over thumbnails on the camera's slow Wi-Fi.
+        if (ready != null || network == null || importing) return;
+        thumbs.execute(() -> {
+            if (importing || !path.equals(image.getTag())) return;
+            try {
+                byte[] data = fetch(network, "/photos/" + Uri.encode(path, "/") + "?size=thumb", 8000);
+                Bitmap bitmap = BitmapFactory.decodeByteArray(data, 0, data.length);
+                if (bitmap == null) return;
+                cache.put(path, bitmap);
+                ui.post(() -> {
+                    if (path.equals(image.getTag())) image.setImageBitmap(bitmap);
+                });
+            } catch (IOException e) {
+                note("thumb failed " + e);
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- import
+
+    private void startImport() {
+        Network network = camera;
+        if (network == null) return;
+        List<String> todo = new ArrayList<>();
+        for (String path : shown) if (selected.contains(path)) todo.add(path);
+        importing = true;
+        int mine = ++importRun;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        progress.setMax(todo.size());
+        progress.setProgress(0);
+        progress.setVisibility(View.VISIBLE);
+        refresh();
+        work.execute(() -> {
+            int ok = 0, failed = 0, inRow = 0;
+            try {
+                for (String path : todo) {
+                    if (mine != importRun) return;
+                    String text = "匯入中 " + (ok + failed + 1) + " / " + todo.size() + "，請保持畫面開啟";
+                    ui.post(() -> {
+                        if (mine == importRun) photoStatus.setText(text);
+                    });
+                    boolean saved = download(mine, network, path);
+                    if (saved) {
+                        ok++;
+                        inRow = 0;
+                    } else {
+                        failed++;
+                        inRow++;
+                    }
+                    int count = ok + failed;
+                    ui.post(() -> {
+                        // A finished file is recorded even if the user pressed stop meanwhile.
+                        if (saved) {
+                            done.add(path);
+                            selected.remove(path);
+                            prefs.edit().putStringSet("done", new HashSet<>(done)).apply();
+                        }
+                        if (mine != importRun) return;
+                        progress.setProgress(count);
+                        refresh();
+                    });
+                    if (inRow == 3) break;
+                }
+            } catch (InterruptedException e) {
+                return;
+            }
+            String result = "完成 " + ok + " 張" + (failed > 0 ? "，失敗 " + failed + " 張，可再按一次重試" : "")
+                    + "。存在相簿 Pictures/GRII。";
+            ui.post(() -> {
+                if (mine == importRun) stopImport(result);
+            });
+        });
+    }
+
+    private void stopImport(String message) {
+        importRun++;
+        importing = false;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        progress.setVisibility(View.GONE);
+        photoStatus.setText(message);
+        refresh();
+    }
+
+    private boolean download(int mine, Network network, String path) throws InterruptedException {
         String file = path.substring(path.indexOf('/') + 1);
-        String type = file.toUpperCase().endsWith(".DNG") ? "image/x-adobe-dng" : "image/jpeg";
+        String type = file.toUpperCase(Locale.US).endsWith(".DNG") ? "image/x-adobe-dng" : "image/jpeg";
         ContentResolver resolver = getContentResolver();
         for (int attempt = 0; attempt < 4; attempt++) {
             if (attempt > 0) Thread.sleep(1000L << (attempt - 1));
-            if (cancelled()) return false;
+            if (mine != importRun) return false;
             Uri uri = null;
             HttpURLConnection c = null;
             try {
-                c = open(network, "/photos/" + Uri.encode(path, "/"));
+                c = open(network, "/photos/" + Uri.encode(path, "/"), 10000);
                 long expected = c.getContentLengthLong();
                 ContentValues values = new ContentValues();
                 values.put(MediaStore.MediaColumns.DISPLAY_NAME, file);
@@ -300,7 +802,7 @@ public class MainActivity extends Activity {
                      OutputStream out = resolver.openOutputStream(uri)) {
                     byte[] buffer = new byte[65536];
                     for (int n; (n = in.read(buffer)) != -1; ) {
-                        if (cancelled()) throw new IOException("stopped");
+                        if (mine != importRun) throw new IOException("stopped");
                         out.write(buffer, 0, n);
                         total += n;
                     }
@@ -311,6 +813,7 @@ public class MainActivity extends Activity {
                 resolver.update(uri, values, null, null);
                 return true;
             } catch (IOException | RuntimeException e) {
+                note("download " + file + " " + e);
                 if (uri != null) resolver.delete(uri, null, null);
             } finally {
                 if (c != null) c.disconnect();
