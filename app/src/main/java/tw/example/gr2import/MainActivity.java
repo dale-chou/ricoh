@@ -215,7 +215,7 @@ public class MainActivity extends Activity {
         box.addView(button("開啟手機的 Wi-Fi 設定", false, v -> openSettings(Settings.ACTION_WIFI_SETTINGS)), row(52, 12));
         box.addView(button("相機名稱與密碼", false, v -> editCamera(false)), row(52, 12));
         box.addView(button("複製診斷紀錄", false, v -> copyLog()), row(52, 12));
-        box.addView(label("版本 0.3・非官方測試版", 12, MUTED), row(0, 16));
+        box.addView(label("版本 0.4・非官方測試版", 12, MUTED), row(0, 16));
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
@@ -282,7 +282,7 @@ public class MainActivity extends Activity {
     private void copyLog() {
         String text;
         synchronized (log) {
-            text = "版本 0.3, Android SDK " + android.os.Build.VERSION.SDK_INT + ", "
+            text = "版本 0.4, Android SDK " + android.os.Build.VERSION.SDK_INT + ", "
                     + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + "\n" + log;
         }
         getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("GR II log", text));
@@ -498,7 +498,7 @@ public class MainActivity extends Activity {
         for (String path : all) {
             if (!showRaw && path.toUpperCase(Locale.US).endsWith(".DNG")) continue;
             shown.add(path);
-            if (!before.contains(path) && !done.contains(path)) selected.add(path);
+            if (!before.contains(path) && !done.contains(path) && selected.size() < 30) selected.add(path);
         }
         selected.retainAll(new HashSet<>(shown));
         if (!importing) photoStatus.setText("清單已更新，共 " + shown.size() + " 張，已選 " + selected.size() + " 張");
@@ -652,11 +652,11 @@ public class MainActivity extends Activity {
         tools.addView(raw, new LinearLayout.LayoutParams(0, dp(48), 1));
         selectButton = button("", false, v -> {
             if (importing) return;
-            if (selected.isEmpty()) selected.addAll(shown);
+            if (selected.isEmpty()) selectNewest();
             else selected.clear();
             refresh();
         });
-        tools.addView(selectButton, new LinearLayout.LayoutParams(dp(120), dp(44)));
+        tools.addView(selectButton, new LinearLayout.LayoutParams(dp(140), dp(44)));
         box.addView(tools, row(0, 4));
 
         GridView grid = new GridView(this);
@@ -694,14 +694,22 @@ public class MainActivity extends Activity {
         for (String path : all) {
             if (!showRaw && path.toUpperCase(Locale.US).endsWith(".DNG")) continue;
             shown.add(path);
-            if (!done.contains(path)) selected.add(path);
         }
-        photoStatus.setText("共 " + shown.size() + " 張，新照片 " + selected.size() + " 張已先幫你選好");
+        selectNewest();
+        photoStatus.setText("共 " + shown.size() + " 張，已先選最新 " + selected.size() + " 張未匯入的照片");
         refresh();
     }
 
+    /** A full card takes hours over the camera's Wi-Fi, so only the newest few are preselected. */
+    private void selectNewest() {
+        for (String path : shown) {
+            if (selected.size() >= 30) break;
+            if (!done.contains(path)) selected.add(path);
+        }
+    }
+
     private void refresh() {
-        selectButton.setText(selected.isEmpty() ? "全部選取" : "取消選取");
+        selectButton.setText(selected.isEmpty() ? "選最新 30 張" : "取消選取");
         importButton.setText(importing ? "停止" : selected.isEmpty() ? "請點選照片" : "匯入 " + selected.size() + " 張");
         importButton.setEnabled(importing || !selected.isEmpty());
         importButton.setAlpha(importButton.isEnabled() ? 1f : 0.4f);
